@@ -1,0 +1,11 @@
+// Add "custom/claude-sessions" to "modules-left", "modules-center" or
+// "modules-right" in ~/.config/waybar/config.jsonc, then paste this block
+// alongside the other module definitions.
+"custom/claude-sessions": {
+  "exec": "~/.local/bin/claude-sessions-status",
+  "return-type": "json",
+  "interval": 10,
+  "signal": 11,
+  "tooltip": true,
+  "escape": false
+}

@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Waybar custom module: how many Claude Code sessions are running, and
+# what each one is doing. Prints one line of Waybar JSON.
+#
+#   text     robot icon + one dot per session, colored by status
+#            (falls back to per-status counts past CLAUDE_SESSIONS_MAX_DOTS)
+#   tooltip  one line per session: status, project, how long in that state
+#   class    "waiting" if any session needs you, else "working", else "idle";
+#            "empty" when no sessions (the module hides itself)
+
+set -u
+STATE_DIR="${CLAUDE_SESSIONS_DIR:-${XDG_RUNTIME_DIR:-/tmp}/claude-sessions}"
+ICON="${CLAUDE_SESSIONS_ICON:-󰚩}"
+MAX_DOTS="${CLAUDE_SESSIONS_MAX_DOTS:-6}"
+C_WORKING="${CLAUDE_SESSIONS_COLOR_WORKING:-#7aa2f7}"
+C_WAITING="${CLAUDE_SESSIONS_COLOR_WAITING:-#e0af68}"
+C_IDLE="${CLAUDE_SESSIONS_COLOR_IDLE:-#9ece6a}"
+
+shopt -s nullglob
+files=()
+for f in "$STATE_DIR"/*.json; do
+  pid="$(jq -r '.pid // 0' "$f" 2>/dev/null)"
+  # Drop sessions whose Claude process is gone (terminal closed, crash).
+  if [[ -n "$pid" && "$pid" != 0 ]] && ! kill -0 "$pid" 2>/dev/null; then
+    rm -f "$f"; continue
+  fi
+  files+=("$f")
+done
+
+if (( ${#files[@]} == 0 )); then
+  echo '{"text":"","tooltip":"","class":"empty","alt":"empty"}'
+  exit 0
+fi
+
+jq -s -c --arg icon "$ICON" --argjson max "$MAX_DOTS" --argjson now "$(date +%s)" \
+   --arg cw "$C_WORKING" --arg cq "$C_WAITING" --arg ci "$C_IDLE" '
+  def esc: gsub("&";"&amp;") | gsub("<";"&lt;") | gsub(">";"&gt;");
+  def color: {working:$cw, waiting:$cq, idle:$ci}[.] // $ci;
+  def glyph: {working:"●", waiting:"◆", idle:"○"}[.] // "○";
+  def nice: {working:"Working", waiting:"Needs you", idle:"Idle"}[.] // .;
+  def ago: ($now - .) as $s
+    | if $s < 60 then "\($s)s" elif $s < 3600 then "\($s/60|floor)m"
+      else "\($s/3600|floor)h \(($s%3600)/60|floor)m" end;
+  def rank: {waiting:0, working:1, idle:2}[.] // 3;
+  def dot($st): "<span color=\"\($st|color)\">\($st|glyph)</span>";
+
+  sort_by((.status|rank), .since) as $s
+  | ($s | map(.status)) as $sts
+  | (if any($sts[]; .=="waiting") then "waiting"
+     elif any($sts[]; .=="working") then "working" else "idle" end) as $cls
+  | (if ($s|length) <= $max then ($sts | map(dot(.)) | join(""))
+     else (["waiting","working","idle"]
+           | map(. as $st | ($sts|map(select(.==$st))|length) as $n
+                 | select($n>0) | "\(dot($st))\($n)") | join(" ")) end) as $dots
+  | {
+      text: "\($icon) \($dots)",
+      class: $cls,
+      alt: $cls,
+      tooltip: (
+        "Claude Code: \($s|length) session\(if ($s|length)==1 then "" else "s" end)\n" +
+        ($s | map(
+          "\(dot(.status)) <b>\(.cwd|split("/")|map(select(.!=""))|last // "/"|esc)</b>  " +
+          "\(.status|nice) · \(.since|ago)" +
+          (if .status=="waiting" and (.message//"")!="" then "\n     <i>\(.message|esc)</i>" else "" end)
+        ) | join("\n"))
+      )
+    }' "${files[@]}"

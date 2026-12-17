@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Claude Code hook: records the state of each running session so the
+# Waybar module (claude-sessions-status) can show it in the top bar.
+#
+# Wire it to these hook events in ~/.claude/settings.json (install.sh does it):
+#   SessionStart, UserPromptSubmit, PostToolUse, Notification, Stop, SessionEnd
+#
+# Reads the hook's JSON payload on stdin. Never blocks Claude: always exits 0.
+
+set -u
+STATE_DIR="${CLAUDE_SESSIONS_DIR:-${XDG_RUNTIME_DIR:-/tmp}/claude-sessions}"
+SIGNAL="${CLAUDE_SESSIONS_SIGNAL:-11}"
+
+payload="$(cat)"
+command -v jq >/dev/null || exit 0
+
+mapfile -t f < <(jq -r '(.hook_event_name, .session_id, .cwd, .notification_type, .message)
+                        | (. // "") | tostring | gsub("[\r\n]+"; " ")' <<<"$payload" 2>/dev/null)
+event="${f[0]:-}" session_id="${f[1]:-}" cwd="${f[2]:-$PWD}" notif_type="${f[3]:-}" message="${f[4]:-}"
+[[ -z "$session_id" ]] && exit 0
+[[ -z "$cwd" ]] && cwd="$PWD"
+
+mkdir -p "$STATE_DIR" 2>/dev/null && chmod 700 "$STATE_DIR" 2>/dev/null
+file="$STATE_DIR/${session_id//[^A-Za-z0-9_-]/_}.json"
+
+# Find the PID of the Claude Code process that ran us, so the status
+# script can drop sessions whose terminal was closed without SessionEnd.
+find_claude_pid() {
+  local pid=$PPID comm cmd
+  for _ in 1 2 3 4 5 6 7 8; do
+    [[ -z "$pid" || "$pid" -le 1 ]] && break
+    comm="$(cat "/proc/$pid/comm" 2>/dev/null)"
+    cmd="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)"
+    if [[ "$comm" == claude* || "$cmd" == *claude* && "$comm" != *sh ]]; then
+      echo "$pid"; return
+    fi
+    pid="$(awk '/^PPid:/{print $2}' "/proc/$pid/status" 2>/dev/null)"
+  done
+  echo "$PPID"
+}
+
+case "$event" in
+  SessionEnd)
+    rm -f "$file"
+    pkill -RTMIN+"$SIGNAL" -x waybar 2>/dev/null
+    exit 0 ;;
+  SessionStart)              status=idle ;;
+  UserPromptSubmit|PostToolUse) status=working ;;
+  Stop)                      status=idle ;;
+  Notification)
+    # Permission prompts / questions need you; the "idle for a while"
+    # reminder does not change anything.
+    if [[ "$notif_type" == "idle_prompt" || "$message" == *"waiting for your input"* ]]; then
+      status=idle
+    else
+      status=waiting
+    fi ;;
+  *) exit 0 ;;
+esac
+
+now="$(date +%s)"
+prev_status="" since="$now" pid=""
+if [[ -f "$file" ]]; then
+  read -r prev_status since pid < <(jq -r '[.status, .since, .pid] | @tsv' "$file" 2>/dev/null)
+fi
+[[ -z "$pid" ]] && pid="$(find_claude_pid)"
+
+# PostToolUse fires constantly; skip the write when nothing changed.
+[[ "$prev_status" == "$status" ]] && exit 0
+since="$now"
+
+tmp="$(mktemp "$STATE_DIR/.tmp.XXXXXX")" || exit 0
+jq -n --arg id "$session_id" --arg cwd "$cwd" --arg status "$status" \
+      --arg msg "$message" --argjson since "$since" --argjson pid "${pid:-0}" \
+      '{id:$id, cwd:$cwd, status:$status, message:$msg, since:$since, pid:$pid}' >"$tmp" \
+  && mv -f "$tmp" "$file" || rm -f "$tmp"
+
+pkill -RTMIN+"$SIGNAL" -x waybar 2>/dev/null
+exit 0

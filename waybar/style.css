@@ -1,0 +1,13 @@
+/* Claude Code sessions — append to ~/.config/waybar/style.css */
+#custom-claude-sessions {
+  margin: 0 7.5px;
+}
+#custom-claude-sessions.empty {
+  margin: 0;
+}
+#custom-claude-sessions.waiting {
+  animation: claude-sessions-pulse 1.2s ease-in-out infinite alternate;
+}
+@keyframes claude-sessions-pulse {
+  to { opacity: 0.45; }
+}
